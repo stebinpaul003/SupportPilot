@@ -1,14 +1,21 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Bot, RotateCcw, Send, Sparkles } from "lucide-react";
+import { Bot, Plus, RotateCcw, Send, Sparkles } from "lucide-react";
 import { ChatMessage } from "@/components/assistant/ChatMessage";
+import { ConversationList } from "@/components/assistant/ConversationList";
 import { ExamplePrompts } from "@/components/assistant/ExamplePrompts";
 import {
   EXAMPLE_CUSTOMER_PROMPTS,
   generateSimulatedCopilotReply,
 } from "@/data/mockData";
-import type { ConversationMessage } from "@/types/support";
+import type {
+  AssistantConversation,
+  ConversationMessage,
+} from "@/types/support";
+
+const STORAGE_KEY = "supportpilot-conversations";
+const LEGACY_STORAGE_KEY = "supportpilot-chat";
 
 const INITIAL_MESSAGES: ConversationMessage[] = [
   {
@@ -23,6 +30,23 @@ const INITIAL_MESSAGES: ConversationMessage[] = [
   },
 ];
 
+const DEFAULT_CONVERSATION: AssistantConversation = {
+  id: "default-chat",
+  title: "New Conversation",
+  updatedAt: "Just now",
+  messages: INITIAL_MESSAGES,
+};
+
+interface AssistantChatState {
+  activeId: string;
+  conversations: AssistantConversation[];
+}
+
+const DEFAULT_STATE: AssistantChatState = {
+  activeId: DEFAULT_CONVERSATION.id,
+  conversations: [DEFAULT_CONVERSATION],
+};
+
 function getCurrentTimeLabel(): string {
   return new Date().toLocaleTimeString([], {
     hour: "2-digit",
@@ -30,74 +54,216 @@ function getCurrentTimeLabel(): string {
   });
 }
 
+function createConversationTitle(messages: ConversationMessage[]): string {
+  const firstUserMsg = messages.find((msg) => msg.sender === "customer");
+  if (!firstUserMsg) return "New Conversation";
+
+  const clean = firstUserMsg.content.trim();
+  return clean.length > 36 ? `${clean.slice(0, 36)}...` : clean;
+}
+
+function loadSavedConversations(): AssistantChatState {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved) as {
+        activeId?: string;
+        conversations?: unknown;
+      };
+
+      if (
+        parsed &&
+        Array.isArray(parsed.conversations) &&
+        parsed.conversations.length > 0
+      ) {
+        const validConversations = parsed.conversations.filter(
+          (item): item is AssistantConversation =>
+            Boolean(item) &&
+            typeof item.id === "string" &&
+            typeof item.title === "string" &&
+            Array.isArray(item.messages)
+        );
+
+        if (validConversations.length > 0) {
+          const hasActive = validConversations.some(
+            (c) => c.id === parsed.activeId
+          );
+          return {
+            activeId: hasActive
+              ? (parsed.activeId as string)
+              : validConversations[0].id,
+            conversations: validConversations,
+          };
+        }
+      }
+    }
+
+    // Preserve and migrate single-chat history from the previous version
+    const legacySaved = localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (legacySaved) {
+      const legacyMessages = JSON.parse(legacySaved) as unknown;
+      if (Array.isArray(legacyMessages) && legacyMessages.length > 0) {
+        const migrated: AssistantConversation = {
+          id: "chat-migrated",
+          title: createConversationTitle(
+            legacyMessages as ConversationMessage[]
+          ),
+          updatedAt: "Saved",
+          messages: legacyMessages as ConversationMessage[],
+        };
+        return {
+          activeId: migrated.id,
+          conversations: [migrated],
+        };
+      }
+    }
+  } catch {
+    // Ignore malformed localStorage data and fall back to a clean default chat
+  }
+
+  return DEFAULT_STATE;
+}
+
 export default function AssistantPage() {
-  const [messages, setMessages] =
-    useState<ConversationMessage[]>(INITIAL_MESSAGES);
+  const [chatState, setChatState] = useState<AssistantChatState>(DEFAULT_STATE);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [input, setInput] = useState("");
-  const [isTyping, setIsTyping] = useState(false);
+  const [typingIds, setTypingIds] = useState<string[]>([]);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  const { conversations, activeId } = chatState;
+  const activeConversation =
+    conversations.find((conv) => conv.id === activeId) ?? conversations[0];
+  const messages = activeConversation.messages;
+  const isTyping = typingIds.includes(activeConversation.id);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isTyping]);
+  }, [messages.length, isTyping, activeConversation.id]);
 
   useEffect(() => {
-    const saved = localStorage.getItem("supportpilot-chat");
+    // Schedule localStorage hydration in a callback after initial mount
+    // so server and client initial renders stay identical.
+    const timer = setTimeout(() => {
+      setChatState(loadSavedConversations());
+      setHistoryLoaded(true);
+    }, 0);
 
-    if (saved) {
-      setMessages(JSON.parse(saved));
-    }
-
-    setHistoryLoaded(true);
+    return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
     if (!historyLoaded) return;
 
-    localStorage.setItem(
-      "supportpilot-chat",
-      JSON.stringify(messages)
-    );
-  }, [messages, historyLoaded]);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(chatState));
+    } catch {
+      // Ignore storage quota or restricted browser mode errors
+    }
+  }, [chatState, historyLoaded]);
+
+  const handleNewChat = () => {
+    const newConv: AssistantConversation = {
+      id: `chat-${Date.now()}`,
+      title: "New Conversation",
+      updatedAt: getCurrentTimeLabel(),
+      messages: INITIAL_MESSAGES,
+    };
+
+    setChatState((prev) => ({
+      activeId: newConv.id,
+      conversations: [newConv, ...prev.conversations],
+    }));
+    setInput("");
+  };
+
+  const handleSelectConversation = (id: string) => {
+    setChatState((prev) => ({ ...prev, activeId: id }));
+    setInput("");
+  };
 
   const sendMessage = (textToSend?: string) => {
     const trimmed = (textToSend ?? input).trim();
-    if (!trimmed || isTyping) return;
+    // Capture the target conversation ID before the async timer starts
+    const targetId = activeConversation.id;
+    if (!trimmed || typingIds.includes(targetId)) return;
 
+    const timestamp = getCurrentTimeLabel();
     const userMessage: ConversationMessage = {
       id: `user-${Date.now()}`,
       sender: "customer",
       authorName: "Support Agent (Test)",
       content: trimmed,
-      timestamp: getCurrentTimeLabel(),
+      timestamp,
     };
 
-    setMessages((prev) => [...prev, userMessage]);
-    if (!textToSend) setInput("");
-    setIsTyping(true);
+    setChatState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((conv) => {
+        if (conv.id !== targetId) return conv;
+        const updatedMessages = [...conv.messages, userMessage];
+        return {
+          ...conv,
+          title:
+            conv.title === "New Conversation"
+              ? createConversationTitle(updatedMessages)
+              : conv.title,
+          updatedAt: timestamp,
+          messages: updatedMessages,
+        };
+      }),
+    }));
 
-    // Simulated async response to preview loading states before real AI API wiring
+    if (!textToSend) setInput("");
+    setTypingIds((prev) => [...prev, targetId]);
+
+    // Simulated async response; always appends to targetId even if user switches chats
     setTimeout(() => {
       const simulated = generateSimulatedCopilotReply(trimmed);
+      const replyTime = getCurrentTimeLabel();
       const aiMessage: ConversationMessage = {
         id: `ai-${Date.now()}`,
         sender: "ai",
         authorName: "SupportPilot AI",
         content: simulated.answer,
-        timestamp: getCurrentTimeLabel(),
+        timestamp: replyTime,
         confidence: simulated.confidence,
         sources: simulated.sources,
       };
-      setMessages((prev) => [...prev, aiMessage]);
-      setIsTyping(false);
+
+      setChatState((prev) => ({
+        ...prev,
+        conversations: prev.conversations.map((conv) =>
+          conv.id === targetId
+            ? {
+                ...conv,
+                updatedAt: replyTime,
+                messages: [...conv.messages, aiMessage],
+              }
+            : conv
+        ),
+      }));
+      setTypingIds((prev) => prev.filter((id) => id !== targetId));
     }, 550);
   };
 
   const handleReset = () => {
-    setMessages(INITIAL_MESSAGES);
+    const targetId = activeConversation.id;
+    setChatState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((conv) =>
+        conv.id === targetId
+          ? {
+              ...conv,
+              title: "New Conversation",
+              updatedAt: "Just now",
+              messages: INITIAL_MESSAGES,
+            }
+          : conv
+      ),
+    }));
     setInput("");
-    setIsTyping(false);
+    setTypingIds((prev) => prev.filter((id) => id !== targetId));
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -113,16 +279,16 @@ export default function AssistantPage() {
       <section className="lg:col-span-8 flex flex-col rounded-2xl border border-slate-200/80 bg-white shadow-xs overflow-hidden h-[calc(100vh-11rem)] min-h-[520px]">
         {/* Chat Header */}
         <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-3.5 bg-white">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
               <Bot className="h-5 w-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  AI Support Copilot
+                <h2 className="truncate text-sm font-semibold text-slate-900">
+                  {activeConversation.title}
                 </h2>
-                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                <span className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
                   <Sparkles className="h-2.5 w-2.5" />
                   Simulated Preview
                 </span>
@@ -133,14 +299,25 @@ export default function AssistantPage() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleReset}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Reset Chat</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-100 lg:hidden"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>New</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleReset}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Reset Chat</span>
+            </button>
+          </div>
         </div>
 
         {/* Messages Stream */}
@@ -207,8 +384,18 @@ export default function AssistantPage() {
         </div>
       </section>
 
-      {/* Right Rail: Example Customer Support Messages */}
+      {/* Right Rail: Conversation Switcher & Example Prompts */}
       <aside className="lg:col-span-4 space-y-4">
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <ConversationList
+            conversations={conversations}
+            activeId={activeConversation.id}
+            typingIds={typingIds}
+            onSelect={handleSelectConversation}
+            onNewChat={handleNewChat}
+          />
+        </div>
+
         <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
           <ExamplePrompts
             prompts={EXAMPLE_CUSTOMER_PROMPTS}

@@ -72,3 +72,10 @@ export interface OverviewMetric {
   trend: "up" | "down";
   description: string;
 }
+
+export interface AssistantConversation {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messages: ConversationMessage[];
+}
