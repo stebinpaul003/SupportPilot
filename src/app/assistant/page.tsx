@@ -33,6 +33,7 @@ function getCurrentTimeLabel(): string {
 export default function AssistantPage() {
   const [messages, setMessages] =
     useState<ConversationMessage[]>(INITIAL_MESSAGES);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [input, setInput] = useState("");
   const [isTyping, setIsTyping] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -40,6 +41,25 @@ export default function AssistantPage() {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isTyping]);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("supportpilot-chat");
+
+    if (saved) {
+      setMessages(JSON.parse(saved));
+    }
+
+    setHistoryLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!historyLoaded) return;
+
+    localStorage.setItem(
+      "supportpilot-chat",
+      JSON.stringify(messages)
+    );
+  }, [messages, historyLoaded]);
 
   const sendMessage = (textToSend?: string) => {
     const trimmed = (textToSend ?? input).trim();
