@@ -1,14 +1,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Bot, Plus, RotateCcw, Send, Sparkles } from "lucide-react";
+import {
+  AlertCircle,
+  Bot,
+  Plus,
+  RotateCcw,
+  Send,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { ChatMessage } from "@/components/assistant/ChatMessage";
 import { ConversationList } from "@/components/assistant/ConversationList";
 import { ExamplePrompts } from "@/components/assistant/ExamplePrompts";
-import {
-  EXAMPLE_CUSTOMER_PROMPTS,
-  generateSimulatedCopilotReply,
-} from "@/data/mockData";
+import { EXAMPLE_CUSTOMER_PROMPTS } from "@/data/mockData";
 import type {
   AssistantConversation,
   ConversationMessage,
@@ -23,10 +28,8 @@ const INITIAL_MESSAGES: ConversationMessage[] = [
     sender: "ai",
     authorName: "SupportPilot AI",
     content:
-      "Hi! I'm your SupportPilot AI Copilot. Paste a customer question below or click an example support message to preview how I draft grounded replies using your Knowledge Base.",
+      "Hi! I'm your SupportPilot AI Copilot. Ask a customer support question below or click an example prompt to get a real AI response.",
     timestamp: "Just now",
-    confidence: 98,
-    sources: ["billing-proration-policy.pdf", "webhook-verification-guide.md"],
   },
 ];
 
@@ -40,6 +43,11 @@ const DEFAULT_CONVERSATION: AssistantConversation = {
 interface AssistantChatState {
   activeId: string;
   conversations: AssistantConversation[];
+}
+
+interface ChatApiResponse {
+  content?: unknown;
+  error?: unknown;
 }
 
 const DEFAULT_STATE: AssistantChatState = {
@@ -129,6 +137,7 @@ export default function AssistantPage() {
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [input, setInput] = useState("");
   const [typingIds, setTypingIds] = useState<string[]>([]);
+  const [errorsById, setErrorsById] = useState<Record<string, string>>({});
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const { conversations, activeId } = chatState;
@@ -136,6 +145,7 @@ export default function AssistantPage() {
     conversations.find((conv) => conv.id === activeId) ?? conversations[0];
   const messages = activeConversation.messages;
   const isTyping = typingIds.includes(activeConversation.id);
+  const activeError = errorsById[activeConversation.id] ?? null;
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -162,6 +172,15 @@ export default function AssistantPage() {
     }
   }, [chatState, historyLoaded]);
 
+  const clearErrorForConversation = (conversationId: string) => {
+    setErrorsById((prev) => {
+      if (!(conversationId in prev)) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+  };
+
   const handleNewChat = () => {
     const newConv: AssistantConversation = {
       id: `chat-${Date.now()}`,
@@ -182,9 +201,9 @@ export default function AssistantPage() {
     setInput("");
   };
 
-  const sendMessage = (textToSend?: string) => {
+  const sendMessage = async (textToSend?: string) => {
     const trimmed = (textToSend ?? input).trim();
-    // Capture the target conversation ID before the async timer starts
+    // Capture the target conversation ID before awaiting the network request
     const targetId = activeConversation.id;
     if (!trimmed || typingIds.includes(targetId)) return;
 
@@ -215,22 +234,52 @@ export default function AssistantPage() {
     }));
 
     if (!textToSend) setInput("");
+    clearErrorForConversation(targetId);
     setTypingIds((prev) => [...prev, targetId]);
 
-    // Simulated async response; always appends to targetId even if user switches chats
-    setTimeout(() => {
-      const simulated = generateSimulatedCopilotReply(trimmed);
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ message: trimmed }),
+      });
+
+      let data: ChatApiResponse | null = null;
+      try {
+        data = (await response.json()) as ChatApiResponse;
+      } catch {
+        data = null;
+      }
+
+      if (!response.ok) {
+        const errorText =
+          typeof data?.error === "string"
+            ? data.error
+            : "Unable to get a response from the AI assistant. Please try again.";
+        setErrorsById((prev) => ({ ...prev, [targetId]: errorText }));
+        return;
+      }
+
+      if (typeof data?.content !== "string" || data.content.trim().length === 0) {
+        setErrorsById((prev) => ({
+          ...prev,
+          [targetId]: "The AI assistant returned an empty response. Please try again.",
+        }));
+        return;
+      }
+
       const replyTime = getCurrentTimeLabel();
       const aiMessage: ConversationMessage = {
         id: `ai-${Date.now()}`,
         sender: "ai",
         authorName: "SupportPilot AI",
-        content: simulated.answer,
+        content: data.content,
         timestamp: replyTime,
-        confidence: simulated.confidence,
-        sources: simulated.sources,
       };
 
+      // Update only the conversation that originated the request, even if the user switched chats
       setChatState((prev) => ({
         ...prev,
         conversations: prev.conversations.map((conv) =>
@@ -243,8 +292,15 @@ export default function AssistantPage() {
             : conv
         ),
       }));
+    } catch {
+      setErrorsById((prev) => ({
+        ...prev,
+        [targetId]:
+          "Network error: could not reach the AI assistant. Please try again.",
+      }));
+    } finally {
       setTypingIds((prev) => prev.filter((id) => id !== targetId));
-    }, 550);
+    }
   };
 
   const handleReset = () => {
@@ -263,13 +319,14 @@ export default function AssistantPage() {
       ),
     }));
     setInput("");
+    clearErrorForConversation(targetId);
     setTypingIds((prev) => prev.filter((id) => id !== targetId));
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      sendMessage();
+      void sendMessage();
     }
   };
 
@@ -288,13 +345,13 @@ export default function AssistantPage() {
                 <h2 className="truncate text-sm font-semibold text-slate-900">
                   {activeConversation.title}
                 </h2>
-                <span className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                <span className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
                   <Sparkles className="h-2.5 w-2.5" />
-                  Simulated Preview
+                  Live AI
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                Drafts answers grounded in 5 indexed Knowledge Base docs
+                Connected to your SupportPilot AI backend
               </p>
             </div>
           </div>
@@ -327,17 +384,45 @@ export default function AssistantPage() {
           ))}
 
           {isTyping && (
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3" role="status" aria-live="polite">
               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-white">
                 <Bot className="h-4 w-4" />
               </div>
-              <div className="rounded-2xl rounded-tl-sm border border-slate-200/80 bg-white px-4 py-3 shadow-xs">
+              <div className="flex items-center gap-2.5 rounded-2xl rounded-tl-sm border border-slate-200/80 bg-white px-4 py-3 shadow-xs">
                 <div className="flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-indigo-400 animate-bounce" />
                   <span className="h-2 w-2 rounded-full bg-indigo-400 animate-bounce [animation-delay:150ms]" />
                   <span className="h-2 w-2 rounded-full bg-indigo-400 animate-bounce [animation-delay:300ms]" />
                 </div>
+                <span className="text-xs font-medium text-slate-500">
+                  Generating reply...
+                </span>
               </div>
+            </div>
+          )}
+
+          {activeError && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-rose-900">
+                    Could not generate AI reply
+                  </p>
+                  <p className="mt-0.5 text-rose-700">{activeError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => clearErrorForConversation(activeConversation.id)}
+                aria-label="Dismiss error"
+                className="rounded-md p-1 text-rose-500 hover:bg-rose-100 hover:text-rose-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -349,7 +434,7 @@ export default function AssistantPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              sendMessage();
+              void sendMessage();
             }}
             className="flex items-end gap-3"
           >
@@ -374,7 +459,7 @@ export default function AssistantPage() {
               className="inline-flex h-11 shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Send className="h-4 w-4" />
-              <span>Send</span>
+              <span>{isTyping ? "Sending..." : "Send"}</span>
             </button>
           </form>
           <p className="mt-2 text-[11px] text-slate-400">
@@ -399,17 +484,17 @@ export default function AssistantPage() {
         <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
           <ExamplePrompts
             prompts={EXAMPLE_CUSTOMER_PROMPTS}
-            onSelectPrompt={(msg) => sendMessage(msg)}
+            onSelectPrompt={(msg) => void sendMessage(msg)}
             disabled={isTyping}
           />
         </div>
 
         <div className="rounded-2xl border border-indigo-100 bg-indigo-50/60 p-4 text-xs leading-relaxed text-indigo-900">
-          <p className="font-semibold mb-1">How this works in production</p>
+          <p className="font-semibold mb-1">Next up: Knowledge Base RAG</p>
           <p className="text-indigo-800/85">
-            In Phase 2, sending a message will search vector embeddings from
-            your Knowledge Base (RAG) and stream an LLM response via a Next.js
-            Route Handler.
+            Now that live AI replies are connected, the next phase will search
+            your Knowledge Base documents and inject relevant context into each
+            prompt.
           </p>
         </div>
       </aside>
