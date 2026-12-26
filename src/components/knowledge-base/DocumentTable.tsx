@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, Search, Trash2 } from "lucide-react";
+import { FileText, Loader2, Search, Trash2 } from "lucide-react";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import type { KnowledgeDocument } from "@/types/support";
 
@@ -8,17 +8,21 @@ interface DocumentTableProps {
   documents: KnowledgeDocument[];
   searchQuery: string;
   onSearchChange: (value: string) => void;
-  onDeleteDocument: (id: string) => void;
+  onDeleteDocument: (doc: KnowledgeDocument) => void;
+  isLoading?: boolean;
+  deletingId?: string | null;
 }
 
 /**
- * Displays indexed and processing documents in the Knowledge Base.
+ * Displays indexed documents loaded from the backend or newly uploaded.
  */
 export function DocumentTable({
   documents,
   searchQuery,
   onSearchChange,
   onDeleteDocument,
+  isLoading = false,
+  deletingId = null,
 }: DocumentTableProps) {
   return (
     <section className="rounded-2xl border border-slate-200/80 bg-white shadow-xs overflow-hidden">
@@ -44,14 +48,32 @@ export function DocumentTable({
         </div>
       </div>
 
-      {documents.length === 0 ? (
+      {isLoading ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-6 py-12 text-center"
+        >
+          <Loader2 className="mx-auto h-7 w-7 animate-spin text-indigo-600" />
+          <p className="mt-2.5 text-sm font-medium text-slate-700">
+            Loading Knowledge Base documents...
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Fetching saved document metadata from your local index.
+          </p>
+        </div>
+      ) : documents.length === 0 ? (
         <div className="px-6 py-12 text-center">
           <FileText className="mx-auto h-8 w-8 text-slate-300" />
           <p className="mt-2 text-sm font-medium text-slate-700">
-            No matching documents found
+            {searchQuery.trim()
+              ? "No matching documents found"
+              : "No documents uploaded yet"}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Try clearing your search filter or upload a new document above.
+            {searchQuery.trim()
+              ? "Try clearing your search filter or upload a new document above."
+              : "Upload a .md or .txt document above to index it into your Knowledge Base."}
           </p>
         </div>
       ) : (
@@ -92,11 +114,16 @@ export function DocumentTable({
 
                 <button
                   type="button"
-                  onClick={() => onDeleteDocument(doc.id)}
+                  disabled={deletingId === doc.id}
+                  onClick={() => onDeleteDocument(doc)}
                   aria-label={`Remove ${doc.title}`}
-                  className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600"
+                  className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  <Trash2 className="h-4 w-4" />
+                  {deletingId === doc.id ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-rose-600" />
+                  ) : (
+                    <Trash2 className="h-4 w-4" />
+                  )}
                 </button>
               </div>
             </div>
