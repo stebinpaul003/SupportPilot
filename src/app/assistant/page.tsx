@@ -28,7 +28,7 @@ const INITIAL_MESSAGES: ConversationMessage[] = [
     sender: "ai",
     authorName: "SupportPilot AI",
     content:
-      "Hi! I'm your SupportPilot AI Copilot. Ask a customer support question below or click an example prompt to get a real AI response.",
+      "Hi! I'm your SupportPilot Knowledge Base AI. Ask a customer support question below or click an example prompt to get an answer grounded in your indexed documents.",
     timestamp: "Just now",
   },
 ];
@@ -45,8 +45,13 @@ interface AssistantChatState {
   conversations: AssistantConversation[];
 }
 
-interface ChatApiResponse {
-  content?: unknown;
+interface KnowledgeAnswerSource {
+  fileName?: unknown;
+}
+
+interface KnowledgeAnswerResponse {
+  answer?: unknown;
+  sources?: unknown;
   error?: unknown;
 }
 
@@ -238,17 +243,17 @@ export default function AssistantPage() {
     setTypingIds((prev) => [...prev, targetId]);
 
     try {
-      const response = await fetch("/api/chat", {
+      const response = await fetch("/api/knowledge/answer", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ message: trimmed }),
+        body: JSON.stringify({ question: trimmed }),
       });
 
-      let data: ChatApiResponse | null = null;
+      let data: KnowledgeAnswerResponse | null = null;
       try {
-        data = (await response.json()) as ChatApiResponse;
+        data = (await response.json()) as KnowledgeAnswerResponse;
       } catch {
         data = null;
       }
@@ -257,26 +262,44 @@ export default function AssistantPage() {
         const errorText =
           typeof data?.error === "string"
             ? data.error
-            : "Unable to get a response from the AI assistant. Please try again.";
+            : "Unable to get a response from Knowledge Base AI. Please try again.";
         setErrorsById((prev) => ({ ...prev, [targetId]: errorText }));
         return;
       }
 
-      if (typeof data?.content !== "string" || data.content.trim().length === 0) {
+      if (typeof data?.answer !== "string" || data.answer.trim().length === 0) {
         setErrorsById((prev) => ({
           ...prev,
-          [targetId]: "The AI assistant returned an empty response. Please try again.",
+          [targetId]: "Knowledge Base AI returned an empty response. Please try again.",
         }));
         return;
       }
+
+      // Extract unique source filenames returned by the server (never fabricate citations)
+      const rawSources = Array.isArray(data.sources) ? data.sources : [];
+      const uniqueFileNames = Array.from(
+        new Set(
+          rawSources
+            .map((source) =>
+              source && typeof source === "object"
+                ? (source as KnowledgeAnswerSource).fileName
+                : undefined
+            )
+            .filter(
+              (name): name is string =>
+                typeof name === "string" && name.trim().length > 0
+            )
+        )
+      );
 
       const replyTime = getCurrentTimeLabel();
       const aiMessage: ConversationMessage = {
         id: `ai-${Date.now()}`,
         sender: "ai",
         authorName: "SupportPilot AI",
-        content: data.content,
+        content: data.answer.trim(),
         timestamp: replyTime,
+        ...(uniqueFileNames.length > 0 ? { sources: uniqueFileNames } : {}),
       };
 
       // Update only the conversation that originated the request, even if the user switched chats
@@ -347,11 +370,11 @@ export default function AssistantPage() {
                 </h2>
                 <span className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
                   <Sparkles className="h-2.5 w-2.5" />
-                  Live AI
+                  Knowledge Base AI
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                Connected to your SupportPilot AI backend
+                Answers grounded in your indexed Knowledge Base documents
               </p>
             </div>
           </div>
@@ -490,11 +513,11 @@ export default function AssistantPage() {
         </div>
 
         <div className="rounded-2xl border border-indigo-100 bg-indigo-50/60 p-4 text-xs leading-relaxed text-indigo-900">
-          <p className="font-semibold mb-1">Next up: Knowledge Base RAG</p>
+          <p className="font-semibold mb-1">How Knowledge Base AI works</p>
           <p className="text-indigo-800/85">
-            Now that live AI replies are connected, the next phase will search
-            your Knowledge Base documents and inject relevant context into each
-            prompt.
+            Each question searches your indexed Knowledge Base chunks, generates
+            a grounded answer from that evidence, and cites the exact source
+            documents used.
           </p>
         </div>
       </aside>

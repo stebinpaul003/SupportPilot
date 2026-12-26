@@ -44,7 +44,7 @@ export function ChatMessage({ message }: ChatMessageProps) {
 
       {/* Bubble */}
       <div
-        className={`group max-w-[85%] sm:max-w-[75%] space-y-2 ${isUser ? "items-end" : "items-start"
+        className={`group min-w-0 max-w-[85%] sm:max-w-[75%] space-y-2 ${isUser ? "items-end" : "items-start"
           }`}
       >
         <div
@@ -65,7 +65,7 @@ export function ChatMessage({ message }: ChatMessageProps) {
         </div>
 
         <div
-          className={`rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-line ${isUser
+          className={`rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere] ${isUser
             ? "bg-indigo-600 text-white rounded-tr-sm shadow-xs"
             : "bg-white text-slate-800 border border-slate-200/80 rounded-tl-sm shadow-xs"
             }`}
