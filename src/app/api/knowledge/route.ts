@@ -30,6 +30,9 @@ export async function GET() {
         category: doc.category,
         sizeBytes: doc.sizeBytes,
         chunkCount: doc.chunkCount,
+        ...(typeof doc.pageCount === "number"
+          ? { pageCount: doc.pageCount }
+          : {}),
         createdAt: doc.createdAt,
       });
     }

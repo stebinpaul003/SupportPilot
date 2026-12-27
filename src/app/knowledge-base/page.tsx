@@ -18,7 +18,8 @@ import type {
   KnowledgeDocument,
 } from "@/types/support";
 
-const MAX_FILE_SIZE_BYTES = 512 * 1024; // 512 KB
+const MAX_TEXT_FILE_SIZE_BYTES = 512 * 1024; // 512 KB for .txt and .md
+const MAX_PDF_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB for .pdf
 
 interface KnowledgeApiDocument {
   id: string;
@@ -28,6 +29,7 @@ interface KnowledgeApiDocument {
   category: DocumentCategory;
   sizeBytes: number;
   chunkCount: number;
+  pageCount?: number;
   createdAt: string;
 }
 
@@ -56,10 +58,17 @@ function formatBytes(bytes: number): string {
 
 function isSupportedFile(fileName: string): boolean {
   const lower = fileName.toLowerCase();
-  return lower.endsWith(".md") || lower.endsWith(".txt");
+  return (
+    lower.endsWith(".pdf") || lower.endsWith(".md") || lower.endsWith(".txt")
+  );
 }
 
 function toKnowledgeDocument(doc: KnowledgeApiDocument): KnowledgeDocument {
+  const pageNote =
+    typeof doc.pageCount === "number"
+      ? ` from ${doc.pageCount} ${doc.pageCount === 1 ? "page" : "pages"}`
+      : "";
+
   return {
     id: doc.id,
     title: doc.title,
@@ -75,7 +84,7 @@ function toKnowledgeDocument(doc: KnowledgeApiDocument): KnowledgeDocument {
     }),
     summary: `Indexed ${doc.chunkCount} semantic ${
       doc.chunkCount === 1 ? "chunk" : "chunks"
-    } into the Knowledge Base.`,
+    }${pageNote} into the Knowledge Base.`,
   };
 }
 
@@ -196,7 +205,7 @@ export default function KnowledgeBasePage() {
     for (const file of files) {
       if (!isSupportedFile(file.name)) {
         errors.push(
-          `${file.name}: Unsupported file format. Only .txt and .md files are supported.`
+          `${file.name}: Unsupported file format. Only .pdf, .txt, and .md files are supported.`
         );
         continue;
       }
@@ -206,9 +215,17 @@ export default function KnowledgeBasePage() {
         continue;
       }
 
-      if (file.size > MAX_FILE_SIZE_BYTES) {
+      const isPdf = file.name.toLowerCase().endsWith(".pdf");
+      if (isPdf && file.size > MAX_PDF_FILE_SIZE_BYTES) {
         errors.push(
-          `${file.name}: File is too large. Maximum allowed size is 512 KB.`
+          `${file.name}: PDF file is too large. Maximum allowed size is 5 MB.`
+        );
+        continue;
+      }
+
+      if (!isPdf && file.size > MAX_TEXT_FILE_SIZE_BYTES) {
+        errors.push(
+          `${file.name}: File is too large. Maximum allowed size for .txt and .md is 512 KB.`
         );
         continue;
       }

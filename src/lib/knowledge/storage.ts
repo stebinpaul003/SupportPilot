@@ -7,10 +7,11 @@ export interface IndexedDocumentMeta {
   id: string;
   title: string;
   fileName: string;
-  fileType: "Markdown" | "TXT";
+  fileType: "PDF" | "Markdown" | "TXT";
   category: DocumentCategory;
   sizeBytes: number;
   chunkCount: number;
+  pageCount?: number;
   createdAt: string;
 }
 

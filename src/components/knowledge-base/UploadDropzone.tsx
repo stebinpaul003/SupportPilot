@@ -18,7 +18,7 @@ interface UploadDropzoneProps {
 }
 
 /**
- * Interactive drag-and-drop and file-picker UI for uploading .md and .txt
+ * Interactive drag-and-drop and file-picker UI for uploading .pdf, .md, and .txt
  * documents to POST /api/knowledge/upload.
  */
 export function UploadDropzone({
@@ -125,7 +125,7 @@ export function UploadDropzone({
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".md,.txt"
+          accept=".pdf,.md,.txt"
           disabled={isUploading}
           onChange={handleFileChange}
           className="hidden"
@@ -152,7 +152,7 @@ export function UploadDropzone({
           )}
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          Supports Markdown (.md) and TXT (.txt) files up to 512 KB each
+          Supports PDF (up to 5 MB) and Markdown (.md) / TXT (.txt) up to 512 KB
         </p>
       </div>
     </section>

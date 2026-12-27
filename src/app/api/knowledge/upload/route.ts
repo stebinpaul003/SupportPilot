@@ -1,6 +1,11 @@
 import path from "node:path";
 import { chunkText } from "@/lib/knowledge/chunkText";
 import {
+  extractPdfText,
+  MAX_PDF_FILE_SIZE_BYTES,
+  PdfExtractionError,
+} from "@/lib/knowledge/extractPdfText";
+import {
   createSafeDocumentId,
   saveDocumentToIndex,
   type IndexedChunk,
@@ -12,7 +17,7 @@ import type { DocumentCategory } from "@/types/support";
 
 const OLLAMA_EMBED_URL = "http://127.0.0.1:11434/api/embed";
 const EMBEDDING_MODEL = "embeddinggemma";
-const MAX_FILE_SIZE_BYTES = 512 * 1024; // 512 KB
+const MAX_TEXT_FILE_SIZE_BYTES = 512 * 1024; // 512 KB for .txt and .md
 const EMBED_BATCH_SIZE = 16;
 const EMBED_TIMEOUT_MS = 60_000;
 
@@ -167,8 +172,8 @@ async function generateAllEmbeddings(chunks: string[]): Promise<number[][]> {
 
 /**
  * POST /api/knowledge/upload
- * Accepts a multipart upload (.txt or .md + category), splits it into chunks,
- * embeds them with Ollama, and atomically saves them to the local JSON index.
+ * Accepts a multipart upload (.pdf, .txt, or .md + category), extracts text,
+ * splits it into chunks, embeds them with Ollama, and saves atomically.
  */
 export async function POST(request: Request) {
   // 1. Parse multipart form data
@@ -208,20 +213,17 @@ export async function POST(request: Request) {
   // Strip any directory segments so filenames are never treated as filesystem paths
   const safeFileName = path.basename(rawFile.name || "").trim();
   const lowerName = safeFileName.toLowerCase();
+  const isPdf = lowerName.endsWith(".pdf");
   const isMarkdown = lowerName.endsWith(".md");
   const isText = lowerName.endsWith(".txt");
 
-  if (!isMarkdown && !isText) {
+  if (!isPdf && !isMarkdown && !isText) {
     return Response.json(
-      { error: "Unsupported file format. Please upload a .txt or .md file." },
+      {
+        error:
+          "Unsupported file format. Please upload a .pdf, .txt, or .md file.",
+      },
       { status: 415 }
-    );
-  }
-
-  if (rawFile.size > MAX_FILE_SIZE_BYTES) {
-    return Response.json(
-      { error: "File is too large. Maximum allowed size is 512 KB." },
-      { status: 413 }
     );
   }
 
@@ -232,8 +234,46 @@ export async function POST(request: Request) {
     );
   }
 
-  // 4. Extract text and split into overlapping chunks
-  const text = await rawFile.text();
+  if (isPdf && rawFile.size > MAX_PDF_FILE_SIZE_BYTES) {
+    return Response.json(
+      { error: "PDF file is too large. Maximum allowed size is 5 MB." },
+      { status: 413 }
+    );
+  }
+
+  if (!isPdf && rawFile.size > MAX_TEXT_FILE_SIZE_BYTES) {
+    return Response.json(
+      {
+        error:
+          "Text and Markdown files are too large. Maximum allowed size is 512 KB.",
+      },
+      { status: 413 }
+    );
+  }
+
+  // 4. Extract text (PDF via unpdf, TXT/MD via UTF-8) and split into chunks
+  let text: string;
+  let pageCount: number | undefined;
+
+  if (isPdf) {
+    try {
+      const pdfBytes = new Uint8Array(await rawFile.arrayBuffer());
+      const extracted = await extractPdfText(pdfBytes);
+      text = extracted.text;
+      pageCount = extracted.pageCount;
+    } catch (error) {
+      if (error instanceof PdfExtractionError) {
+        return Response.json({ error: error.message }, { status: error.status });
+      }
+      return Response.json(
+        { error: "Failed to extract text from the uploaded PDF." },
+        { status: 400 }
+      );
+    }
+  } else {
+    text = await rawFile.text();
+  }
+
   const chunks = chunkText(text, { maxChars: 800, overlapChars: 120 });
   if (chunks.length === 0) {
     return Response.json(
@@ -264,10 +304,11 @@ export async function POST(request: Request) {
     id: documentId,
     title: toDisplayTitle(safeFileName),
     fileName: safeFileName,
-    fileType: isMarkdown ? "Markdown" : "TXT",
+    fileType: isPdf ? "PDF" : isMarkdown ? "Markdown" : "TXT",
     category,
     sizeBytes: rawFile.size,
     chunkCount: chunks.length,
+    ...(pageCount !== undefined ? { pageCount } : {}),
     createdAt,
   };
 

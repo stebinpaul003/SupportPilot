@@ -73,7 +73,7 @@ export function DocumentTable({
           <p className="mt-1 text-xs text-slate-500">
             {searchQuery.trim()
               ? "Try clearing your search filter or upload a new document above."
-              : "Upload a .md or .txt document above to index it into your Knowledge Base."}
+              : "Upload a .pdf, .md, or .txt document above to index it into your Knowledge Base."}
           </p>
         </div>
       ) : (
@@ -93,7 +93,13 @@ export function DocumentTable({
                     <h3 className="text-sm font-semibold text-slate-900">
                       {doc.title}
                     </h3>
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                    <span
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                        doc.fileType === "PDF"
+                          ? "bg-rose-50 text-rose-700 border border-rose-200/70"
+                          : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
                       {doc.fileType}
                     </span>
                     <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
