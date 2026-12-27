@@ -55,6 +55,59 @@ interface KnowledgeAnswerResponse {
   error?: unknown;
 }
 
+interface ChatHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+const WELCOME_MESSAGE_ID = "welcome-1";
+const MAX_HISTORY_MESSAGES = 6;
+const MAX_HISTORY_MESSAGE_LENGTH = 2000;
+const MAX_TOTAL_HISTORY_CHARS = 8000;
+
+function truncateHistoryMessage(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_HISTORY_MESSAGE_LENGTH) {
+    return trimmed;
+  }
+  return trimmed.slice(0, MAX_HISTORY_MESSAGE_LENGTH);
+}
+
+function buildRecentHistory(
+  messages: ConversationMessage[]
+): ChatHistoryItem[] {
+  const candidates = messages
+    .filter(
+      (msg) =>
+        msg.id !== WELCOME_MESSAGE_ID &&
+        (msg.sender === "customer" || msg.sender === "ai") &&
+        msg.content.trim().length > 0
+    )
+    .slice(-MAX_HISTORY_MESSAGES)
+    .map((msg) => ({
+      role: (msg.sender === "customer" ? "user" : "assistant") as
+        | "user"
+        | "assistant",
+      content: truncateHistoryMessage(msg.content),
+    }));
+
+  // Walk backward from newest to oldest so the most recent messages stay within
+  // the 8,000-character combined budget, then reverse to preserve chronological order.
+  const selectedNewestFirst: ChatHistoryItem[] = [];
+  let totalChars = 0;
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const item = candidates[i];
+    if (totalChars + item.content.length > MAX_TOTAL_HISTORY_CHARS) {
+      break;
+    }
+    selectedNewestFirst.push(item);
+    totalChars += item.content.length;
+  }
+
+  return selectedNewestFirst.reverse();
+}
+
 const DEFAULT_STATE: AssistantChatState = {
   activeId: DEFAULT_CONVERSATION.id,
   conversations: [DEFAULT_CONVERSATION],
@@ -208,8 +261,9 @@ export default function AssistantPage() {
 
   const sendMessage = async (textToSend?: string) => {
     const trimmed = (textToSend ?? input).trim();
-    // Capture the target conversation ID before awaiting the network request
+    // Capture the active conversation ID and its prior history before awaiting
     const targetId = activeConversation.id;
+    const history = buildRecentHistory(activeConversation.messages);
     if (!trimmed || typingIds.includes(targetId)) return;
 
     const timestamp = getCurrentTimeLabel();
@@ -248,7 +302,7 @@ export default function AssistantPage() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ question: trimmed }),
+        body: JSON.stringify({ question: trimmed, history }),
       });
 
       let data: KnowledgeAnswerResponse | null = null;
