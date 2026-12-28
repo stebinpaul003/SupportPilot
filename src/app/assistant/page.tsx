@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Send,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
 import { ChatMessage } from "@/components/assistant/ChatMessage";
@@ -50,6 +51,14 @@ interface KnowledgeAnswerSource {
 }
 
 interface KnowledgeAnswerResponse {
+  answer?: unknown;
+  sources?: unknown;
+  error?: unknown;
+}
+
+interface AnswerStreamEvent {
+  type?: unknown;
+  text?: unknown;
   answer?: unknown;
   sources?: unknown;
   error?: unknown;
@@ -195,7 +204,11 @@ export default function AssistantPage() {
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [input, setInput] = useState("");
   const [typingIds, setTypingIds] = useState<string[]>([]);
+  const [streamingById, setStreamingById] = useState<Record<string, string>>(
+    {}
+  );
   const [errorsById, setErrorsById] = useState<Record<string, string>>({});
+  const abortControllersRef = useRef<Record<string, AbortController>>({});
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const { conversations, activeId } = chatState;
@@ -203,11 +216,24 @@ export default function AssistantPage() {
     conversations.find((conv) => conv.id === activeId) ?? conversations[0];
   const messages = activeConversation.messages;
   const isTyping = typingIds.includes(activeConversation.id);
+  const activeStreamingText = streamingById[activeConversation.id];
   const activeError = errorsById[activeConversation.id] ?? null;
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, isTyping, activeConversation.id]);
+  }, [
+    messages.length,
+    isTyping,
+    activeStreamingText,
+    activeConversation.id,
+  ]);
+
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => {
+      Object.values(controllers).forEach((controller) => controller.abort());
+    };
+  }, []);
 
   useEffect(() => {
     // Schedule localStorage hydration in a callback after initial mount
@@ -237,6 +263,25 @@ export default function AssistantPage() {
       delete next[conversationId];
       return next;
     });
+  };
+
+  const clearStreamingForConversation = (conversationId: string) => {
+    setStreamingById((prev) => {
+      if (!(conversationId in prev)) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+  };
+
+  const handleStopGenerating = (conversationId: string) => {
+    const controller = abortControllersRef.current[conversationId];
+    if (controller) {
+      controller.abort();
+      delete abortControllersRef.current[conversationId];
+    }
+    clearStreamingForConversation(conversationId);
+    setTypingIds((prev) => prev.filter((id) => id !== conversationId));
   };
 
   const handleNewChat = () => {
@@ -294,44 +339,15 @@ export default function AssistantPage() {
 
     if (!textToSend) setInput("");
     clearErrorForConversation(targetId);
+    clearStreamingForConversation(targetId);
     setTypingIds((prev) => [...prev, targetId]);
 
-    try {
-      const response = await fetch("/api/knowledge/answer", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ question: trimmed, history }),
-      });
+    const controller = new AbortController();
+    abortControllersRef.current[targetId] = controller;
 
-      let data: KnowledgeAnswerResponse | null = null;
-      try {
-        data = (await response.json()) as KnowledgeAnswerResponse;
-      } catch {
-        data = null;
-      }
-
-      if (!response.ok) {
-        const errorText =
-          typeof data?.error === "string"
-            ? data.error
-            : "Unable to get a response from Knowledge Base AI. Please try again.";
-        setErrorsById((prev) => ({ ...prev, [targetId]: errorText }));
-        return;
-      }
-
-      if (typeof data?.answer !== "string" || data.answer.trim().length === 0) {
-        setErrorsById((prev) => ({
-          ...prev,
-          [targetId]: "Knowledge Base AI returned an empty response. Please try again.",
-        }));
-        return;
-      }
-
-      // Extract unique source filenames returned by the server (never fabricate citations)
-      const rawSources = Array.isArray(data.sources) ? data.sources : [];
-      const uniqueFileNames = Array.from(
+    const extractUniqueFileNames = (rawSourcesValue: unknown): string[] => {
+      const rawSources = Array.isArray(rawSourcesValue) ? rawSourcesValue : [];
+      return Array.from(
         new Set(
           rawSources
             .map((source) =>
@@ -345,18 +361,117 @@ export default function AssistantPage() {
             )
         )
       );
+    };
+
+    try {
+      const response = await fetch("/api/knowledge/answer", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ question: trimmed, history, stream: true }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        let data: KnowledgeAnswerResponse | null = null;
+        try {
+          data = (await response.json()) as KnowledgeAnswerResponse;
+        } catch {
+          data = null;
+        }
+        const errorText =
+          typeof data?.error === "string"
+            ? data.error
+            : "Unable to get a response from Knowledge Base AI. Please try again.";
+        setErrorsById((prev) => ({ ...prev, [targetId]: errorText }));
+        return;
+      }
+
+      if (!response.body) {
+        setErrorsById((prev) => ({
+          ...prev,
+          [targetId]: "Streaming response is unavailable. Please try again.",
+        }));
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let lineBuffer = "";
+      let completedAnswer: string | null = null;
+      let completedSources: string[] = [];
+
+      const handleStreamEvent = (event: AnswerStreamEvent) => {
+        if (event.type === "delta" && typeof event.text === "string") {
+          setStreamingById((prev) => ({
+            ...prev,
+            [targetId]: (prev[targetId] ?? "") + event.text,
+          }));
+          return;
+        }
+
+        if (event.type === "error") {
+          const message =
+            typeof event.error === "string"
+              ? event.error
+              : "The AI response stream was interrupted.";
+          throw new Error(message);
+        }
+
+        if (event.type === "done") {
+          const answer =
+            typeof event.answer === "string" ? event.answer.trim() : "";
+          if (!answer) {
+            throw new Error(
+              "Knowledge Base AI returned an empty response. Please try again."
+            );
+          }
+          completedAnswer = answer;
+          completedSources = extractUniqueFileNames(event.sources);
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          lineBuffer += decoder.decode();
+          if (lineBuffer.trim().length > 0) {
+            const trailingEvent = JSON.parse(lineBuffer) as AnswerStreamEvent;
+            handleStreamEvent(trailingEvent);
+          }
+          break;
+        }
+
+        lineBuffer += decoder.decode(value, { stream: true });
+        const lines = lineBuffer.split("\n");
+        lineBuffer = lines.pop() ?? "";
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const parsedEvent = JSON.parse(line) as AnswerStreamEvent;
+          handleStreamEvent(parsedEvent);
+        }
+      }
+
+      if (completedAnswer === null) {
+        throw new Error(
+          "The AI response stream ended unexpectedly before finishing."
+        );
+      }
 
       const replyTime = getCurrentTimeLabel();
       const aiMessage: ConversationMessage = {
         id: `ai-${Date.now()}`,
         sender: "ai",
         authorName: "SupportPilot AI",
-        content: data.answer.trim(),
+        content: completedAnswer,
         timestamp: replyTime,
-        ...(uniqueFileNames.length > 0 ? { sources: uniqueFileNames } : {}),
+        ...(completedSources.length > 0 ? { sources: completedSources } : {}),
       };
 
-      // Update only the conversation that originated the request, even if the user switched chats
+      // Save only completed answers into chatState/localStorage for the originating chat
+      clearStreamingForConversation(targetId);
       setChatState((prev) => ({
         ...prev,
         conversations: prev.conversations.map((conv) =>
@@ -369,19 +484,32 @@ export default function AssistantPage() {
             : conv
         ),
       }));
-    } catch {
+    } catch (error) {
+      clearStreamingForConversation(targetId);
+
+      // User clicked "Stop Generating": discard partial stream silently without saving
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      const errorText =
+        error instanceof Error && error.message
+          ? error.message
+          : "Network error: could not reach the AI assistant. Please try again.";
       setErrorsById((prev) => ({
         ...prev,
-        [targetId]:
-          "Network error: could not reach the AI assistant. Please try again.",
+        [targetId]: errorText,
       }));
     } finally {
+      delete abortControllersRef.current[targetId];
+      clearStreamingForConversation(targetId);
       setTypingIds((prev) => prev.filter((id) => id !== targetId));
     }
   };
 
   const handleReset = () => {
     const targetId = activeConversation.id;
+    handleStopGenerating(targetId);
     setChatState((prev) => ({
       ...prev,
       conversations: prev.conversations.map((conv) =>
@@ -397,7 +525,6 @@ export default function AssistantPage() {
     }));
     setInput("");
     clearErrorForConversation(targetId);
-    setTypingIds((prev) => prev.filter((id) => id !== targetId));
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -460,6 +587,18 @@ export default function AssistantPage() {
             <ChatMessage key={msg.id} message={msg} />
           ))}
 
+          {activeStreamingText && (
+            <ChatMessage
+              message={{
+                id: `streaming-${activeConversation.id}`,
+                sender: "ai",
+                authorName: "SupportPilot AI",
+                content: activeStreamingText,
+                timestamp: "Streaming...",
+              }}
+            />
+          )}
+
           {isTyping && (
             <div className="flex items-center gap-3" role="status" aria-live="polite">
               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-white">
@@ -472,7 +611,7 @@ export default function AssistantPage() {
                   <span className="h-2 w-2 rounded-full bg-indigo-400 animate-bounce [animation-delay:300ms]" />
                 </div>
                 <span className="text-xs font-medium text-slate-500">
-                  Generating reply...
+                  {activeStreamingText ? "Streaming reply..." : "Generating reply..."}
                 </span>
               </div>
             </div>
@@ -530,14 +669,25 @@ export default function AssistantPage() {
               />
             </div>
 
-            <button
-              type="submit"
-              disabled={!input.trim() || isTyping}
-              className="inline-flex h-11 shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Send className="h-4 w-4" />
-              <span>{isTyping ? "Sending..." : "Send"}</span>
-            </button>
+            {isTyping ? (
+              <button
+                type="button"
+                onClick={() => handleStopGenerating(activeConversation.id)}
+                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 text-sm font-semibold text-rose-700 shadow-xs transition-colors hover:bg-rose-100"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>Stop Generating</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" />
+                <span>Send</span>
+              </button>
+            )}
           </form>
           <p className="mt-2 text-[11px] text-slate-400">
             Press <kbd className="rounded border border-slate-200 px-1">Enter</kbd> to send ·{" "}

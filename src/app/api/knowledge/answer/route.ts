@@ -13,13 +13,25 @@ const CHAT_TIMEOUT_MS = 90_000;
 const MAX_HISTORY_MESSAGES = 6;
 const MAX_HISTORY_MESSAGE_LENGTH = 2000;
 const MAX_TOTAL_HISTORY_CHARS = 8000;
+const STREAM_MARKER_HOLD_CHARS = 20;
 const NOT_FOUND_ANSWER =
   "I couldn't find this information in the knowledge base.";
 const DEFAULT_CLARIFICATION_QUESTION =
   "Could you please clarify what specific topic, feature, or issue you're asking about?";
 
 const DANGLING_REFERENCE_PATTERN =
-  /\b(it|its|that|this|those|these|they|them|their|there)\b/i;
+  /\b(it|its|that|this|those|these|they|them|their|there|ones?|same)\b/i;
+
+const CONTINUATION_START_PATTERN =
+  /^(and|also|or|so|then|plus|else|besides|otherwise|instead|except|what about|how about)\b/i;
+
+const PREPOSITIONAL_FRAGMENT_START_PATTERN =
+  /^(for|with|without|during|after|before|under)\b/i;
+
+const QUESTION_STRUCTURE_PATTERN =
+  /\b(who|what|which|where|when|why|how|is|are|was|were|do|does|did|can|could|will|would|should|has|have|had)\b/i;
+
+const TRAILING_FOLLOWUP_PATTERN = /\b(too|as well|either|instead)\s*[?!.]*$/i;
 
 const GENERIC_FILLER_WORDS = new Set([
   "a",
@@ -78,6 +90,7 @@ interface AnswerRequestBody {
   question?: unknown;
   query?: unknown;
   history?: unknown;
+  stream?: unknown;
 }
 
 export interface ChatHistoryMessage {
@@ -85,10 +98,11 @@ export interface ChatHistoryMessage {
   content: string;
 }
 
-interface OllamaChatResponse {
+interface OllamaChatChunk {
   message?: {
     content?: unknown;
   };
+  done?: unknown;
 }
 
 interface QuestionAnalysisOutput {
@@ -112,6 +126,11 @@ export interface AnswerSource {
   chunkIndex: number;
   score: number;
 }
+
+export type AnswerStreamEvent =
+  | { type: "delta"; text: string }
+  | { type: "done"; answer: string; sources: AnswerSource[] }
+  | { type: "error"; error: string };
 
 class AnswerServiceError extends Error {
   status: number;
@@ -186,16 +205,11 @@ function validateHistory(
   return { ok: true, history: validated };
 }
 
-function looksPotentiallyAmbiguous(question: string): boolean {
-  const wordCount = question.trim().split(/\s+/).length;
-  return wordCount <= 4 || DANGLING_REFERENCE_PATTERN.test(question);
-}
-
 /**
- * Catches obviously underspecified queries when there is no conversation history
- * (for example: "What about it?", "Tell me more", or "How is that calculated?").
+ * Returns true when a question contains only generic filler or pronoun words
+ * and names no concrete product, billing, or policy subject.
  */
-function hasNoConcreteSubjectWithoutHistory(question: string): boolean {
+function hasNoConcreteSubject(question: string): boolean {
   const words = question
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
@@ -206,6 +220,27 @@ function hasNoConcreteSubjectWithoutHistory(question: string): boolean {
 
   const substantiveWords = words.filter((w) => !GENERIC_FILLER_WORDS.has(w));
   return substantiveWords.length === 0;
+}
+
+/**
+ * Determines whether a question needs context resolution (pronouns, elliptical
+ * continuations like "And for annual plans?", or generic subjectless phrasing).
+ * Self-contained questions (even short ones like "Refund policy?") bypass this.
+ */
+function needsContextResolution(question: string): boolean {
+  const trimmed = question.trim();
+  if (!trimmed) return false;
+  if (hasNoConcreteSubject(trimmed)) return true;
+  if (DANGLING_REFERENCE_PATTERN.test(trimmed)) return true;
+  if (CONTINUATION_START_PATTERN.test(trimmed)) return true;
+  if (TRAILING_FOLLOWUP_PATTERN.test(trimmed)) return true;
+  if (
+    PREPOSITIONAL_FRAGMENT_START_PATTERN.test(trimmed) &&
+    !QUESTION_STRUCTURE_PATTERN.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function formatHistoryForPrompt(history: ChatHistoryMessage[]): string {
@@ -298,12 +333,27 @@ function validateCitedSources(
   return verified;
 }
 
+function linkAbortSignal(
+  controller: AbortController,
+  externalSignal?: AbortSignal
+): () => void {
+  if (!externalSignal) return () => {};
+  if (externalSignal.aborted) {
+    controller.abort();
+    return () => {};
+  }
+  const onAbort = () => controller.abort();
+  externalSignal.addEventListener("abort", onAbort, { once: true });
+  return () => externalSignal.removeEventListener("abort", onAbort);
+}
+
 async function callOllamaChat(
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
-  options: { jsonFormat?: boolean } = {}
+  options: { jsonFormat?: boolean; signal?: AbortSignal } = {}
 ): Promise<string> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
+  const unlink = linkAbortSignal(controller, options.signal);
 
   try {
     const response = await fetch(OLLAMA_CHAT_URL, {
@@ -331,7 +381,7 @@ async function callOllamaChat(
       );
     }
 
-    const data = (await response.json()) as OllamaChatResponse;
+    const data = (await response.json()) as OllamaChatChunk;
     const rawContent = data?.message?.content;
 
     if (typeof rawContent !== "string" || rawContent.trim().length === 0) {
@@ -367,6 +417,7 @@ async function callOllamaChat(
     );
   } finally {
     clearTimeout(timeoutId);
+    unlink();
   }
 }
 
@@ -376,20 +427,22 @@ async function callOllamaChat(
  */
 async function analyzeQuestionContext(
   question: string,
-  history: ChatHistoryMessage[]
+  history: ChatHistoryMessage[],
+  signal?: AbortSignal
 ): Promise<
-  | { kind: "clear"; searchQuery: string }
+  | { kind: "clear"; searchQuery: string; usedHistory: boolean }
   | { kind: "ambiguous"; clarification: string }
 > {
-  if (history.length === 0 && hasNoConcreteSubjectWithoutHistory(question)) {
+  if (history.length === 0 && hasNoConcreteSubject(question)) {
     return {
       kind: "ambiguous",
       clarification: DEFAULT_CLARIFICATION_QUESTION,
     };
   }
 
-  if (history.length === 0 && !looksPotentiallyAmbiguous(question)) {
-    return { kind: "clear", searchQuery: question };
+  // Self-contained questions skip history rewriting even in multi-turn chats.
+  if (!needsContextResolution(question)) {
+    return { kind: "clear", searchQuery: question, usedHistory: false };
   }
 
   const historyLines =
@@ -409,10 +462,13 @@ async function analyzeQuestionContext(
         content: [
           "You analyze customer support questions before searching a knowledge base.",
           "Step 1: Look at Conversation History and the Latest Question.",
-          "Step 2: If the Latest Question uses a pronoun ('it', 'that', 'this', 'they', 'them') AND Conversation History mentions the topic, replace the pronoun with that topic so status is \"clear\".",
-          "Example (with history): History mentions annual prorated billing; Latest Question 'How is that calculated?' -> {\"status\":\"clear\",\"standaloneQuery\":\"How is prorated billing calculated for annual plans?\",\"clarificationQuestion\":\"\"}.",
+          "Step 2: If the Latest Question is already self-contained and clear on its own (even if its topic completely differs from Conversation History), set status to \"clear\" and keep it as standaloneQuery.",
+          "Step 3: If the Latest Question is a follow-up (using pronouns like 'it', 'that', 'this', 'they', 'them', OR an elliptical continuation like 'And for annual plans?' or 'What about ...?') AND Conversation History supplies the topic, rewrite it into a full standaloneQuery with status \"clear\".",
+          "Example (pronoun follow-up): History mentions annual prorated billing; Latest Question 'How is that calculated?' -> {\"status\":\"clear\",\"standaloneQuery\":\"How is prorated billing calculated for annual plans?\",\"clarificationQuestion\":\"\"}.",
+          "Example (implicit follow-up): History mentions mid-cycle seat billing; Latest Question 'And for annual plans?' -> {\"status\":\"clear\",\"standaloneQuery\":\"How does mid-cycle seat billing work for annual plans?\",\"clarificationQuestion\":\"\"}.",
+          "Example (clear standalone or topic switch): History mentions free trial; Latest Question 'Is it possible to cancel anytime?' -> {\"status\":\"clear\",\"standaloneQuery\":\"Is it possible to cancel a subscription anytime?\",\"clarificationQuestion\":\"\"}.",
           "Example (no history, unclear): History is (None); Latest Question 'Can we change that?' -> {\"status\":\"ambiguous\",\"standaloneQuery\":\"\",\"clarificationQuestion\":\"Could you clarify what setting or feature you want to change?\"}.",
-          "Example (clear standalone): Latest Question 'Is it true that annual plans are prorated?' -> {\"status\":\"clear\",\"standaloneQuery\":\"Is it true that annual plans are prorated?\",\"clarificationQuestion\":\"\"}.",
+          "Never mark a question \"ambiguous\" just because its topic differs from Conversation History.",
           "Mark status as \"ambiguous\" ONLY when there is truly no identifiable subject in either the Latest Question or Conversation History.",
           'Respond ONLY with JSON: {"status": "clear" | "ambiguous", "standaloneQuery": string, "clarificationQuestion": string}.',
         ].join("\n"),
@@ -422,7 +478,7 @@ async function analyzeQuestionContext(
         content: `Conversation History:\n${historyLines}\n\nLatest Question:\n${question}`,
       },
     ],
-    { jsonFormat: true }
+    { jsonFormat: true, signal }
   );
 
   const parsed = parseModelJson<QuestionAnalysisOutput>(rawAnalysis);
@@ -442,7 +498,11 @@ async function analyzeQuestionContext(
       ? parsed.standaloneQuery.trim()
       : question;
 
-  return { kind: "clear", searchQuery: standalone };
+  return {
+    kind: "clear",
+    searchQuery: standalone,
+    usedHistory: history.length > 0,
+  };
 }
 
 async function generateGroundedReply(
@@ -455,10 +515,9 @@ async function generateGroundedReply(
     "Conversation History may be included ONLY to help you understand follow-up references like 'it', 'that', or 'them' in the Customer Question.",
     "NEVER treat Conversation History as factual evidence. Every factual claim in your answer MUST come ONLY from the numbered Knowledge Base Excerpts.",
     "Do NOT use outside knowledge, assumptions, or details not written in the Knowledge Base Excerpts.",
-    'If the Customer Question is too vague or ambiguous even with Conversation History (e.g. unclear pronoun with no clear subject), set "status" to "ambiguous", write a short polite clarification question in "answer", and set "citedSources" to [].',
-    `If the Customer Question is clear, but the Knowledge Base Excerpts do not contain enough evidence to answer it accurately, set "status" to "not_found", "answer" to "${NOT_FOUND_ANSWER}", and "citedSources" to [].`,
+    `If the Knowledge Base Excerpts do not contain enough evidence to answer the Customer Question accurately, set "status" to "not_found", "answer" to "${NOT_FOUND_ANSWER}", and "citedSources" to [].`,
     'If the Knowledge Base Excerpts DO contain the answer, set "status" to "answered", write a concise and helpful "answer" based solely on the excerpts, and set "citedSources" to an array of the 1-based source numbers you used (for example [1] or [1, 2]).',
-    'Respond ONLY with a valid JSON object: {"status": "answered" | "not_found" | "ambiguous", "answer": string, "citedSources": number[]}.',
+    'Respond ONLY with a valid JSON object: {"status": "answered" | "not_found", "answer": string, "citedSources": number[]}.',
   ].join("\n");
 
   const rawContent = await callOllamaChat(
@@ -479,13 +538,6 @@ async function generateGroundedReply(
 
   const answerText =
     typeof parsed.answer === "string" ? parsed.answer.trim() : "";
-
-  if (parsed.status === "ambiguous") {
-    return {
-      answer: answerText || DEFAULT_CLARIFICATION_QUESTION,
-      sources: [],
-    };
-  }
 
   const isAnswered =
     parsed.status === "answered" ||
@@ -517,11 +569,303 @@ async function generateGroundedReply(
   };
 }
 
+function extractTrailingSources(
+  rawText: string,
+  matches: SearchMatch[]
+): { answer: string; sources: AnswerSource[] } {
+  const markerMatch = rawText.match(/\[\[SOURCES\s*:([^\]]*)\]\]/i);
+  const cleanedAnswer = rawText
+    .replace(/\s*\[\[SOURCES[\s\S]*$/i, "")
+    .trim();
+
+  const indicatesMissing =
+    cleanedAnswer.length === 0 ||
+    cleanedAnswer.toLowerCase().includes("couldn't find this information") ||
+    cleanedAnswer.toLowerCase().includes("not mentioned in the knowledge base") ||
+    cleanedAnswer.toLowerCase().includes("does not mention");
+
+  if (indicatesMissing) {
+    return {
+      answer: NOT_FOUND_ANSWER,
+      sources: [],
+    };
+  }
+
+  const parsedNums = markerMatch
+    ? markerMatch[1]
+        .split(",")
+        .map((part) => Number.parseInt(part.trim(), 10))
+        .filter((num) => Number.isInteger(num))
+    : [];
+
+  const verifiedSources = validateCitedSources(parsedNums, matches);
+  if (verifiedSources.length === 0) {
+    return {
+      answer: NOT_FOUND_ANSWER,
+      sources: [],
+    };
+  }
+
+  return {
+    answer: cleanedAnswer,
+    sources: verifiedSources,
+  };
+}
+
+function createSingleMessageNdjsonResponse(
+  answer: string,
+  sources: AnswerSource[]
+): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const deltaLine = `${JSON.stringify({ type: "delta", text: answer })}\n`;
+      const doneLine = `${JSON.stringify({ type: "done", answer, sources })}\n`;
+      controller.enqueue(encoder.encode(deltaLine));
+      controller.enqueue(encoder.encode(doneLine));
+      controller.close();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+    },
+  });
+}
+
+async function createStreamingAnswerResponse(
+  question: string,
+  matches: SearchMatch[],
+  history: ChatHistoryMessage[],
+  requestSignal: AbortSignal
+): Promise<Response> {
+  const systemPrompt = [
+    "You are SupportPilot, a strict customer support assistant.",
+    "Conversation History may be included ONLY to help you understand follow-up references like 'it', 'that', or 'them' in the Customer Question.",
+    "NEVER treat Conversation History as factual evidence. Every factual claim in your answer MUST come ONLY from the numbered Knowledge Base Excerpts.",
+    "Do NOT use outside knowledge, assumptions, or details not written in the Knowledge Base Excerpts.",
+    "NEVER guess 'Yes' or 'No' when a topic is simply absent from the Knowledge Base Excerpts.",
+    "Focus strictly on what the Customer Question asks; omit unrelated facts from the excerpts.",
+    `If NONE of the excerpts contain an answer to the question (for example, an unmentioned payment method or missing topic), respond ONLY with the exact sentence: "${NOT_FOUND_ANSWER}" and do NOT add [[SOURCES: ...]].`,
+    `Otherwise, write a concise answer based solely on the excerpts, NEVER append "${NOT_FOUND_ANSWER}", and on a final separate line at the very end write ONLY: [[SOURCES: 1]] (listing the 1-based source numbers you used).`,
+  ].join("\n");
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
+  const unlink = linkAbortSignal(controller, requestSignal);
+
+  let ollamaResponse: Response;
+  try {
+    ollamaResponse = await fetch(OLLAMA_CHAT_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: CHAT_MODEL,
+        messages: [
+          { role: "system", content: systemPrompt },
+          {
+            role: "user",
+            content: buildEvidencePrompt(question, matches, history),
+          },
+        ],
+        stream: true,
+        think: false,
+        options: {
+          temperature: 0,
+        },
+      }),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    clearTimeout(timeoutId);
+    unlink();
+
+    if (error instanceof Error && error.name === "AbortError") {
+      return Response.json(
+        { error: "The AI request timed out. Please try again." },
+        { status: 504 }
+      );
+    }
+
+    if (error instanceof TypeError) {
+      return Response.json(
+        { error: "AI service is unavailable. Please ensure Ollama is running." },
+        { status: 503 }
+      );
+    }
+
+    return Response.json(
+      { error: "An unexpected error occurred while starting the response." },
+      { status: 500 }
+    );
+  }
+
+  if (!ollamaResponse.ok || !ollamaResponse.body) {
+    clearTimeout(timeoutId);
+    unlink();
+    return Response.json(
+      { error: "The AI service could not process your request." },
+      { status: 502 }
+    );
+  }
+
+  const upstreamReader = ollamaResponse.body.getReader();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(streamController) {
+      const sendEvent = (event: AnswerStreamEvent) => {
+        streamController.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+      };
+
+      let lineBuffer = "";
+      let rawAccumulated = "";
+      let emittedLength = 0;
+      let streamDone = false;
+
+      const flushSafeDelta = (flushToMarker: boolean) => {
+        const markerIndex = rawAccumulated.search(/\[\[SOURCES/i);
+        const safeEnd =
+          markerIndex >= 0
+            ? markerIndex
+            : flushToMarker
+            ? rawAccumulated.length
+            : Math.max(0, rawAccumulated.length - STREAM_MARKER_HOLD_CHARS);
+
+        if (safeEnd > emittedLength) {
+          const delta = rawAccumulated.slice(emittedLength, safeEnd);
+          emittedLength = safeEnd;
+          if (delta.length > 0) {
+            sendEvent({ type: "delta", text: delta });
+          }
+        }
+      };
+
+      const processNdjsonLine = (line: string) => {
+        const trimmedLine = line.trim();
+        if (!trimmedLine) return;
+
+        let parsed: OllamaChatChunk;
+        try {
+          parsed = JSON.parse(trimmedLine) as OllamaChatChunk;
+        } catch {
+          throw new AnswerServiceError(
+            "The AI stream returned malformed data.",
+            502
+          );
+        }
+
+        // Only forward message.content; ignore message.thinking or metadata fields
+        if (typeof parsed?.message?.content === "string") {
+          rawAccumulated += parsed.message.content;
+          flushSafeDelta(false);
+        }
+
+        if (parsed?.done === true) {
+          streamDone = true;
+        }
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await upstreamReader.read();
+          if (done) {
+            lineBuffer += decoder.decode();
+            if (lineBuffer.trim().length > 0) {
+              processNdjsonLine(lineBuffer);
+            }
+            break;
+          }
+
+          lineBuffer += decoder.decode(value, { stream: true });
+          const lines = lineBuffer.split("\n");
+          // Keep the last partial line in buffer until the next chunk completes it
+          lineBuffer = lines.pop() ?? "";
+
+          for (const line of lines) {
+            processNdjsonLine(line);
+          }
+
+          if (streamDone) {
+            break;
+          }
+        }
+
+        if (!streamDone && rawAccumulated.trim().length === 0) {
+          throw new AnswerServiceError(
+            "The AI service returned an empty response.",
+            502
+          );
+        }
+
+        if (!streamDone) {
+          throw new AnswerServiceError(
+            "The AI stream ended unexpectedly before completion.",
+            502
+          );
+        }
+
+        flushSafeDelta(true);
+        const finalResult = extractTrailingSources(rawAccumulated, matches);
+        sendEvent({
+          type: "done",
+          answer: finalResult.answer,
+          sources: finalResult.sources,
+        });
+        streamController.close();
+      } catch (error) {
+        if (requestSignal.aborted) {
+          streamController.close();
+          return;
+        }
+
+        const errorMsg =
+          error instanceof AnswerServiceError
+            ? error.message
+            : error instanceof Error && error.name === "AbortError"
+            ? "The AI request timed out. Please try again."
+            : "The AI response stream was interrupted. Please try again.";
+
+        try {
+          sendEvent({ type: "error", error: errorMsg });
+          streamController.close();
+        } catch {
+          // Stream may already be closed if client disconnected
+        }
+      } finally {
+        clearTimeout(timeoutId);
+        unlink();
+        try {
+          await upstreamReader.cancel();
+        } catch {
+          // Ignore reader cancel errors
+        }
+      }
+    },
+    cancel() {
+      controller.abort();
+      clearTimeout(timeoutId);
+      unlink();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+    },
+  });
+}
+
 /**
  * POST /api/knowledge/answer
- * Optionally uses up to 6 recent conversation messages to resolve follow-up
- * references, asks for clarification on ambiguous queries, retrieves top 4
- * matching chunks, and returns a grounded answer with validated citations.
+ * Supports both standard JSON (`stream: false` / omitted) and real NDJSON streaming
+ * (`stream: true`) with conversation memory, ambiguity detection, and validated citations.
  */
 export async function POST(request: Request) {
   let body: AnswerRequestBody;
@@ -565,18 +909,27 @@ export async function POST(request: Request) {
     return Response.json({ error: historyValidation.error }, { status: 400 });
   }
   const history = historyValidation.history;
+  const shouldStream = body?.stream === true;
 
   // 1. Check for ambiguity and resolve follow-up references when needed
   let retrievalQuery = trimmedQuestion;
+  let effectiveHistory: ChatHistoryMessage[] = [];
   try {
-    const analysis = await analyzeQuestionContext(trimmedQuestion, history);
+    const analysis = await analyzeQuestionContext(
+      trimmedQuestion,
+      history,
+      request.signal
+    );
     if (analysis.kind === "ambiguous") {
-      return Response.json({
-        answer: analysis.clarification,
-        sources: [],
-      });
+      return shouldStream
+        ? createSingleMessageNdjsonResponse(analysis.clarification, [])
+        : Response.json({
+            answer: analysis.clarification,
+            sources: [],
+          });
     }
     retrievalQuery = analysis.searchQuery;
+    effectiveHistory = analysis.usedHistory ? history : [];
   } catch (error) {
     if (error instanceof AnswerServiceError) {
       return Response.json({ error: error.message }, { status: error.status });
@@ -602,18 +955,29 @@ export async function POST(request: Request) {
   }
 
   if (matches.length === 0) {
-    return Response.json({
-      answer: NOT_FOUND_ANSWER,
-      sources: [],
-    });
+    return shouldStream
+      ? createSingleMessageNdjsonResponse(NOT_FOUND_ANSWER, [])
+      : Response.json({
+          answer: NOT_FOUND_ANSWER,
+          sources: [],
+        });
   }
 
-  // 3. Ask Qwen3 1.7B to answer strictly from the retrieved evidence
+  // 3. Stream or return complete grounded response from Qwen3 1.7B
+  if (shouldStream) {
+    return createStreamingAnswerResponse(
+      retrievalQuery,
+      matches,
+      effectiveHistory,
+      request.signal
+    );
+  }
+
   try {
     const result = await generateGroundedReply(
-      trimmedQuestion,
+      retrievalQuery,
       matches,
-      history
+      effectiveHistory
     );
     return Response.json(result);
   } catch (error) {
